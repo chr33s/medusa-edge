@@ -1,0 +1,85 @@
+{
+  "name": "medusa-edge",
+  "version": "0.0.0",
+  "description": "Medusa's catalog on Cloudflare: a Medusa plugin keeps a copy of the catalog in D1, and a Worker serves it to storefronts near the visitor. Medusa runs wherever it runs.",
+  "keywords": [
+    "cloudflare",
+    "cloudflare-workers",
+    "d1",
+    "medusa",
+    "medusa-plugin",
+    "medusa-v2",
+    "storefront"
+  ],
+  "homepage": "https://github.com/chr33s/medusa-edge#readme",
+  "bugs": "https://github.com/chr33s/medusa-edge/issues",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/medusa-edge.git"
+  },
+  "bin": {
+    "medusa-edge": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "migrations",
+    "template",
+    ".medusa/server",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "exports": {
+    "./package.json": "./package.json",
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./read": {
+      "types": "./dist/read.d.ts",
+      "default": "./dist/read.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts"
+    },
+    "./plugin": {
+      "types": "./dist/plugin/index.d.ts",
+      "default": "./dist/plugin/index.js"
+    },
+    "./migrations/*": "./migrations/*"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "check": "npm run format:check && npm run lint && npm run build && npm run typecheck && npm test",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "lint": "oxlint .",
+    "prepare": "node scripts/build.ts",
+    "prepublishOnly": "npm run check",
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsrs -p ."
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "0.4.0",
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@medusajs/framework": "2.25.3",
+    "@types/node": "26.6.12",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
+    "tsrs": "7.1.0",
+    "wrangler": "4.177.0"
+  },
+  "peerDependencies": {
+    "@medusajs/framework": ">=2.23.2 <3"
+  },
+  "peerDependenciesMeta": {
+    "@medusajs/framework": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "npm@11.21.3"
+}

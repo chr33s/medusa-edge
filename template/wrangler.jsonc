@@ -1,0 +1,17 @@
+{
+  "$schema": "{{ROOT}}/node_modules/wrangler/config-schema.json",
+  "name": "{{NAME}}",
+  "main": "worker.js",
+  "compatibility_date": "{{DATE}}",
+  "observability": { "enabled": true },
+  "vars": { "STORE_CORS": "{{CORS}}" },
+  "d1_databases": [
+    {
+      "binding": "CATALOG",
+      "database_name": "{{NAME}}",
+      "database_id": "REPLACE_WITH_D1_ID",
+      "migrations_dir": "{{MIGRATIONS}}",
+    },
+  ],
+  // Custom domain: "routes": [{ "pattern": "catalog.example.com", "custom_domain": true }]
+}
