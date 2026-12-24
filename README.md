@@ -134,7 +134,7 @@ Not projected: customer-group prices, tax-inclusive prices, metadata, unpublishe
 
 ```sh
 npm install
-npm test             # node --test directly on src/ (Node type stripping)
+npm test             # node --test directly on src/ (Node type stripping); test/integration.test.ts runs a build in workerd
 npm run lint         # oxlint
 npm run format       # oxfmt
 npm run check        # format:check, lint, build, typecheck, test

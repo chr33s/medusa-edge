@@ -12,6 +12,10 @@ interface Bound {
   first(c?: string): Promise<Row | SQLOutputValue | null>
 }
 
+/** D1's limit on a string parameter, in bytes. node:sqlite has none this low, and neither does wrangler's local D1. */
+export const MAX_PARAM_BYTES = 2_000_000
+const enc = new TextEncoder()
+
 export function d1(): D1Database {
   const sqlite = new DatabaseSync(":memory:")
   const dir = path.join(import.meta.dirname, "..", "migrations")
@@ -23,6 +27,9 @@ export function d1(): D1Database {
   }
   const prepare = (sql: string) => {
     const run = (args: Array<SQLInputValue>): Result => {
+      if (args.some(a => typeof a === "string" && enc.encode(a).byteLength > MAX_PARAM_BYTES)) {
+        throw new Error("D1_ERROR: string or blob too big: SQLITE_TOOBIG")
+      }
       const named = Object.fromEntries(args.map((a, i) => [`?${i + 1}`, a])),
         s = sqlite.prepare(sql)
       const results = /\?\d/.test(sql) ? s.all(named) : s.all(...args)

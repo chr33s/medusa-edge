@@ -13,7 +13,7 @@ import {
 import { catalog, ftsQuery } from "../src/read.ts"
 import { stored } from "../src/json.ts"
 import type { ListQuery, Filters } from "../src/read.ts"
-import { d1 } from "./d1.ts"
+import { d1, MAX_PARAM_BYTES } from "./d1.ts"
 import type { ProductRecord } from "../src/types.ts"
 
 type R = {
@@ -608,4 +608,33 @@ test("claimSweep atomically acquires the lock when idle, stale, or forced", asyn
   assert.deepEqual(await claimSweep(db, { id: "s4", force: true, staleMs: 60_000, now: t0 + 61_000 }), {
     claimed: true,
   })
+})
+
+test("writes larger than D1 takes in one parameter are split; one that isn't is refused", async () => {
+  const db = d1()
+  const tooBig = "é".repeat(MAX_PARAM_BYTES / 2 + 1)
+  await assert.rejects(async () => db.prepare("SELECT ?1 AS v").bind(tooBig).all(), /too big/)
+  await assert.rejects(db.batch([db.prepare("SELECT ?1 AS v").bind(tooBig)]), /too big/)
+
+  const text = "é".repeat(25_000) // 50 KB
+  const ids = Array.from({ length: 60 }, (_, i) => `p${i}`)
+  const products = await writeProducts(db, {
+    seq: await takeSeq(db),
+    ids,
+    records: ids.map(id => record(id, { description: text })),
+  })
+  assert.deepEqual(products.changed.sort(), [...ids].sort())
+
+  const reference = ids.map(id => ({
+    kind: "category" as const,
+    id,
+    doc: { id, handle: id, title: id, description: text, parent_id: null, rank: 0, path: [id] },
+  }))
+  assert.equal(await writeReference(db, reference, await takeSeq(db)), ids.length)
+
+  const variantIds = Array.from({ length: 30_000 }, (_, i) => `variant_${String(i).padStart(32, "0")}`)
+  const rows = variantIds.map(variant_id => ({ variant_id, channel_id: "sc_1", available: 1 }))
+  assert.equal(await writeStock(db, { seq: await takeSeq(db), variantIds, rows }), true)
+  const n = await db.prepare("SELECT count(*) AS n FROM stock WHERE channel_id = 'sc_1'").first("n")
+  assert.equal(n, variantIds.length)
 })
