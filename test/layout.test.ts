@@ -48,6 +48,8 @@ test("what npm publishes: JavaScript, declarations, the plugin, the migrations; 
     "dist/worker.js",
     "dist/worker.d.ts",
     "dist/read.d.ts",
+    "dist/sign.js",
+    "dist/sign.d.ts",
     "dist/types.d.ts",
     "dist/plugin/index.js",
     "dist/cli.js",

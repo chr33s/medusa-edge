@@ -10,6 +10,7 @@ import {
   writeReference,
   writeStock,
 } from "../src/write.ts"
+import { runOps } from "../src/ops.ts"
 import { catalog, ftsQuery } from "../src/read.ts"
 import { stored } from "../src/json.ts"
 import type { ListQuery, Filters } from "../src/read.ts"
@@ -548,6 +549,76 @@ test("bumpVersion monotonically increases even within the same millisecond", asy
   const b = await bumpVersion(db)
   const c = await bumpVersion(db)
   assert.ok(b > a && c > b)
+})
+
+const version = async (db: D1Database) =>
+  Number(await db.prepare("SELECT value FROM state WHERE key = 'version'").first("value"))
+test("a change whose version can't be moved isn't made, so sending it again makes both", async () => {
+  const { db, shop } = await setup()
+  const v = await version(db)
+  const revoke = () => runOps(db, [{ op: "reference", seq: 10, rows: [{ kind: "region", id: EU.id, doc: EU }] }])
+  await db
+    .prepare(
+      "CREATE TRIGGER down BEFORE UPDATE ON state WHEN NEW.key = 'version' BEGIN SELECT RAISE(ABORT, 'D1 is down'); END",
+    )
+    .run()
+  await assert.rejects(revoke, /D1 is down/)
+  assert.deepEqual([(await shop().reference()).known, await version(db)], [true, v])
+  await db.prepare("DROP TRIGGER down").run()
+  assert.equal((await revoke()).changes, true)
+  assert.equal((await shop().reference()).known, false)
+  assert.ok((await version(db)) > v)
+})
+
+test("a removal moves the version even if a later write of the same op is refused", async () => {
+  const { db, put, titles } = await setup()
+  await put(1, record("a"), record("b"))
+  const v = await version(db)
+  const records = [record("x", { handle: "same" }), record("y", { handle: "same" })]
+  await assert.rejects(writeProducts(db, { seq: 2, ids: ["a", "x", "y"], records }), /UNIQUE/)
+  assert.deepEqual(await titles(), ["b"])
+  assert.ok((await version(db)) > v)
+})
+
+type Written = Awaited<ReturnType<typeof writeProducts | typeof writeStock | typeof writeReference>>
+test("the version moves with every kind of change, and stays when a write changes nothing", async () => {
+  const { db, put } = await setup()
+  const moves = async (write: () => Promise<Written>) => {
+    const v = await version(db)
+    await write()
+    return (await version(db)) > v
+  }
+  const reference = (seq: number, ...channels: Array<string>) =>
+    writeReference(db, [{ kind: "region", id: EU.id, doc: EU }, key(channels)], seq)
+  const stock = (seq: number, variantIds: Array<string>, ...available: Array<number>) =>
+    writeStock(db, {
+      seq,
+      variantIds,
+      rows: available.map((n, i) => ({ variant_id: "a_v", channel_id: `sc_${i + 1}`, available: n })),
+    })
+  const gone = (seq: number) => writeProducts(db, { seq, ids: ["a"], records: [] })
+  const steps: Array<[string, boolean, () => Promise<Written>]> = [
+    ["reference rows removed", true, () => reference(1, "sc_1")],
+    ["the same reference", false, () => reference(2, "sc_1")],
+    ["a reference row changed", true, () => reference(4, "sc_2")],
+    ["an older reference", false, () => reference(3, "sc_1")],
+    ["a new product", true, () => put(5, record("a"))],
+    ["the same product", false, () => put(6, record("a"))],
+    ["a changed product", true, () => put(7, record("a", { title: "A" }))],
+    ["an older product", false, () => put(6, record("a"))],
+    ["new stock", true, () => stock(8, ["a_v"], 5, 5)],
+    ["the same stock", false, () => stock(9, ["a_v"], 5, 5)],
+    ["other stock", true, () => stock(10, ["a_v"], 4, 5)],
+    ["stock gone from a channel", true, () => stock(11, ["a_v"], 4)],
+    ["stock of a variant not named", true, () => stock(12, [], 3)],
+    ["older stock", false, () => stock(9, ["a_v"], 9)],
+    ["an older removal", false, () => gone(6)],
+    ["a removal", true, () => gone(13)],
+    ["the same removal", false, () => gone(14)],
+  ]
+  for (const [what, expected, write] of steps) {
+    assert.equal(await moves(write), expected, what)
+  }
 })
 
 test("writeStock reports changes only when available stock actually changes", async () => {

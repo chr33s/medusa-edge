@@ -92,6 +92,36 @@ List/facet query params: `q` (FTS5 search), `collection`, `category` (handle or 
 (comma-separated), `min`, `max`, `sale=true`. `available` is capped at 10 (`null` if untracked). Errors return
 `{ type, message }`. CORS allows origins in `STORE_CORS` (comma-separated or `*`) without credentials.
 
+### Read limits
+
+Lists and facets that aren't cached go through the whole catalog, so they are limited: by default 100 a minute for one
+client and 1200 a minute for all, at each Cloudflare location. Servers' signed visitors (below) have a total of their
+own, so D1 can get twice that. Over a limit, the answer is `429` with `retry-after: 60`. Cached responses, product pages
+and the other endpoints aren't limited. Change the numbers under `ratelimits` in `edge/wrangler.jsonc` to suit your
+traffic, catalog size and D1 budget. The counts are approximate, and many clients together can still use up the total:
+add a Cloudflare WAF rule if that happens.
+
+A config from before these bindings gets the same numbers in each isolate, which is weaker. Add `ratelimits` as in
+[the template](template/wrangler.jsonc), with two `namespace_id` numbers that nothing else in your account uses.
+
+A client is an IPv4 address or an IPv6 /56. **A server or another Worker that calls the API for its visitors must sign
+each visitor's address**: otherwise they all share one allowance, which one visitor, or for a Worker anyone else's
+Worker, can use up. Use a secret of its own (≥ 32 characters, not `MEDUSA_EDGE_SECRET`, which can write the catalog):
+
+```sh
+npx wrangler secret put MEDUSA_EDGE_VISITOR_SECRET   # in edge/
+```
+
+```js
+import { visitorHeaders } from "medusa-edge/sign"
+
+const headers = { "x-publishable-api-key": key, ...(await visitorHeaders(secret, visitorAddress)) }
+```
+
+Take `visitorAddress` from something visitors can't set themselves, such as `cf-connecting-ip` behind Cloudflare, and
+keep the secret out of the browser. For a job that pages through the catalog, such as a sitemap, raise the limit or read
+D1 directly.
+
 Use this API for browsing/search/product pages and Medusa's Store API for carts and checkout.
 
 ### Custom Worker / Direct D1
@@ -106,7 +136,8 @@ export default createCatalogWorker({
 })
 ```
 
-Additional options: `binding` (`CATALOG`), `secret` (`MEDUSA_EDGE_SECRET`), `ingest` (`/__medusa-edge/ingest`; set the
+Additional options: `binding` (`CATALOG`), `secret` (`MEDUSA_EDGE_SECRET`), `visitorSecret`
+(`MEDUSA_EDGE_VISITOR_SECRET`), `readLimit` (`READ_LIMIT`), `readLimitTotal` (`READ_LIMIT_TOTAL`), `ingest` (`/__medusa-edge/ingest`; set the
 plugin's `ingest` option to the same path).
 
 Read directly from a storefront Worker bound to the same D1 database:

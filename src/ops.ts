@@ -1,5 +1,4 @@
 import {
-  bumpVersion,
   claimSweep,
   notSeenSince,
   productsInChannels,
@@ -126,8 +125,8 @@ export async function runOps(
       changes ||= Boolean(r.changes)
     }
   } finally {
+    // The version has moved already: each write bumps it in the batch that commits its data.
     if (changes) {
-      await bumpVersion(db).catch(() => {})
       onChange?.()
     }
   }

@@ -156,8 +156,13 @@ export function init({ dir = "edge", name, cors = "", force = false, cwd = proce
   const installed = fs.existsSync(path.join(cwd, "node_modules", "medusa-edge"))
     ? path.join(cwd, "node_modules", "medusa-edge")
     : ROOT
+  // Workers of one account that name the same rate limiting namespace share its counts.
+  const namespace = (limit: string) =>
+    String(1 + (crypto.createHash("sha256").update(`${name} ${limit}`).digest().readUInt32BE() >>> 1))
   const vars: Record<string, string> = {
     NAME: name,
+    CLIENTLIMIT: namespace("client"),
+    TOTALLIMIT: namespace("total"),
     DATE: COMPATIBILITY_DATE,
     CORS: cors,
     DIR: posix(path.relative(cwd, out)) || ".",

@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert"
-import { sign } from "../src/sign.ts"
+import { sign, visitorHeaders } from "../src/sign.ts"
+import { localLimiter, network } from "../src/limit.ts"
 import { setTimeout as sleep } from "node:timers/promises"
 import { worker, SECRET, KEY } from "./fixtures.ts"
 import type { ListBody } from "./fixtures.ts"
@@ -152,6 +153,151 @@ test("reads are cached until the catalog changes: a change moves the version, an
     assert.equal((await w.read("/catalog/products?country=dk&utm_source=foo&cb=123")).headers.get("x-cache"), "HIT")
   } finally {
     Reflect.deleteProperty(globalThis, "caches")
+  }
+})
+
+test("a query is cached once however it is spelled, and different queries apart", async () => {
+  const store = new Map<string, Response>()
+  const cache = {
+    match: async (r: Request) => store.get(r.url)?.clone(),
+    put: async (r: Request, res: Response) => void store.set(r.url, res),
+  }
+  Object.assign(globalThis, { caches: { default: cache } })
+  try {
+    const w = worker()
+    await seed(w, "a")
+    const cached = async (url: string) => {
+      const res = await w.read(`/catalog${url}`)
+      assert.equal(res.status, 200, url)
+      return res.headers.get("x-cache")
+    }
+    for (const [first, ...same] of [
+      ["/facets?region_id=reg_eu", "/facets?region_id=reg_eu&country=x&sort=title&page=3&size=5&q="],
+      ["/products?country=dk", "/products?country=DK&sort=new&page=1&size=24.0", "/products?country=dk&sort=relevance"],
+      ["/products?country=dk&q=red+mug", "/products?country=dk&q=red,%20mug!&sort=relevance"],
+      ["/products?country=dk&values=x,y&min=1", "/products?country=dk&values=y,,x,y&min=1.0&sale=no"],
+      ["/products/a?country=dk", "/products/a?country=dk&q=1&min=2"],
+      ["/regions", "/regions?country=dk&q=1"],
+    ]) {
+      assert.equal(await cached(first), "MISS", first)
+      for (const url of same) {
+        assert.equal(await cached(url), "HIT", url)
+      }
+    }
+    for (const url of [
+      "/products?country=dk&q=!",
+      "/products?country=dk&page=2",
+      "/products?country=dk&sale=true",
+      "/products?country=dk&categories=x,y",
+      "/products?country=dk&categories=y,x",
+      "/products?country=dk&tags=x,y&min=1",
+      "/facets?country=dk&max=1",
+    ]) {
+      assert.equal(await cached(url), "MISS", url)
+    }
+    assert.equal((await w.read("/catalog/facets?country=dk&sort=junk")).status, 400)
+  } finally {
+    Reflect.deleteProperty(globalThis, "caches")
+  }
+})
+
+const VISITOR_SECRET = "v".repeat(40)
+test("uncached lists and facets are limited for each client, and in total; a server's signed visitors count apart", async () => {
+  const w = worker()
+  await seed(w, "a")
+  Object.assign(w.env, {
+    READ_LIMIT: localLimiter(2),
+    READ_LIMIT_TOTAL: localLimiter(5),
+    MEDUSA_EDGE_VISITOR_SECRET: VISITOR_SECRET,
+  })
+  let n = 0
+  const get = async (ip: string, headers: Record<string, string> = {}, path = "/catalog/facets") => {
+    const url = `${path}?country=dk&min=${n++}`
+    return w.read(url, { "x-publishable-api-key": KEY, "cf-connecting-ip": ip, ...headers })
+  }
+  const status = async (...args: Parameters<typeof get>) => (await get(...args)).status
+  assert.deepEqual([await status("1.1.1.1"), await status("1.1.1.1", {}, "/catalog/products")], [200, 200])
+  const refused = await get("1.1.1.1", { origin: "https://shop.example" })
+  assert.deepEqual(
+    [
+      refused.status,
+      refused.headers.get("retry-after"),
+      refused.headers.get("cache-control"),
+      refused.headers.get("access-control-allow-origin"),
+    ],
+    [429, "60", "no-store", "https://shop.example"],
+  )
+  assert.equal(refused.headers.get("access-control-expose-headers"), "retry-after")
+  const elsewhere = await w.fetch(`https://other.example/catalog/facets?country=dk&min=${n++}`, {
+    headers: { "x-publishable-api-key": KEY, "cf-connecting-ip": "1.1.1.1" },
+  })
+  assert.equal(elsewhere.status, 429, "another host is no new allowance")
+  assert.equal(await status("1.1.1.1", {}, "/catalog/products/a"), 200, "product pages aren't limited")
+
+  // One server's address, two visitors
+  const visitor = (ip: string, secret = VISITOR_SECRET) => visitorHeaders(secret, ip)
+  assert.equal(await status("1.1.1.1", await visitor("2.2.2.2")), 200)
+  assert.equal(await status("1.1.1.1", await visitor("2.2.2.2")), 200)
+  assert.equal(await status("1.1.1.1", await visitor("2.2.2.2")), 429)
+  assert.equal(await status("1.1.1.1", await visitor("3.3.3.3")), 200)
+  assert.equal(await status("1.1.1.1", await visitor("4.4.4.4", "w".repeat(40))), 429, "another secret names no one")
+  const swapped = { ...(await visitor("4.4.4.4")), "x-medusa-edge-visitor": "5.5.5.5" }
+  assert.equal(await status("1.1.1.1", swapped), 429, "nor does a signature for another address")
+
+  // Direct clients have had 2 of their 5
+  assert.deepEqual([await status("6.6.6.1"), await status("6.6.6.2"), await status("6.6.6.3")], [200, 200, 200])
+  assert.equal(await status("6.6.6.4"), 429, "the total")
+  assert.equal(await status("1.1.1.1", await visitor("7.7.7.7")), 200, "which leaves the server's visitors theirs")
+})
+
+test("without the bindings, or when one fails, limits hold in the isolate", async () => {
+  const w = worker()
+  await seed(w, "a")
+  const statuses = async () => {
+    const seen = new Map<number, number>()
+    for (let i = 0; i < 101; i++) {
+      const { status } = await w.read(`/catalog/facets?country=dk&min=${i}`)
+      seen.set(status, (seen.get(status) ?? 0) + 1)
+    }
+    return [...seen]
+  }
+  assert.deepEqual(await statuses(), [
+    [200, 100],
+    [429, 1],
+  ])
+  Object.assign(w.env, { READ_LIMIT: { limit: () => Promise.reject(new Error("down")) } })
+  assert.deepEqual(await statuses(), [[429, 101]])
+})
+
+test("a limiter starts over each minute; an IPv6 /56 is one client", async () => {
+  let now = 0
+  const l = localLimiter(1, () => now)
+  const ok = async () => (await l.limit({ key: "a" })).success
+  assert.deepEqual([await ok(), await ok()], [true, false])
+  now = 60_000
+  assert.equal(await ok(), true)
+  assert.equal(network("1.2.3.4"), "1.2.3.4")
+  for (const same of ["::ffff:1.2.3.4", "1.2.3.4:5678", "[::ffff:1.2.3.4]:5678"]) {
+    assert.equal(network(same), "1.2.3.4", same)
+  }
+  assert.equal(network("[2001:db8:1:ab01::1]:5678"), network("2001:db8:1:ab01::1"))
+  assert.equal(network("2001:db8:1:ab01::1"), network("2001:0DB8:1:abff:1:2:3:4"))
+  assert.notEqual(network("2001:db8:1:ab01::1"), network("2001:db8:1:ac01::1"))
+  assert.equal(network("::1"), "0:0:0:0::/56")
+})
+
+test("a request that ends during its version read leaves the others unaffected", { timeout: 5000 }, async () => {
+  const w = worker()
+  await seed(w, "a")
+  // When a client disconnects, the runtime drops the request's I/O: what the request awaits never settles.
+  const dropped = { prepare: () => ({ bind: () => ({ first: () => new Promise(() => {}) }) }), getBookmark: () => null }
+  const live = w.db.withSession()
+  let sessions = 0
+  Object.assign(w.db, { withSession: () => (sessions++ === 0 ? dropped : live) })
+  void w.read("/catalog/regions")
+  assert.equal(sessions, 1, "the first request is in its version read")
+  for (const path of ["/catalog/regions", "/catalog/products?country=dk"]) {
+    assert.equal((await w.read(path)).status, 200)
   }
 })
 

@@ -40,6 +40,10 @@
       "types": "./dist/read.d.ts",
       "default": "./dist/read.js"
     },
+    "./sign": {
+      "types": "./dist/sign.d.ts",
+      "default": "./dist/sign.js"
+    },
     "./types": {
       "types": "./dist/types.d.ts"
     },

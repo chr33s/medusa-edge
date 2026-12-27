@@ -2,29 +2,15 @@ import { readState } from "./write.ts"
 import { verifyBytes, verifyHeaders } from "./sign.ts"
 import { BadRequest, isBadRequest, runOps } from "./ops.ts"
 import { isObject, parseJson } from "./json.ts"
-import { catalog } from "./read.ts"
+import { catalog, ftsQuery } from "./read.ts"
+import { CLIENT_LIMIT, TOTAL_LIMIT, clientOf, isLimiter, localLimiter } from "./limit.ts"
+import type { Limiter } from "./limit.ts"
 import type { ListQuery, Reference, Sort } from "./read.ts"
 
 const MAX_BODY = 10 * 2 ** 20
 const VERSION_TTL_MS = 1000
 const MAX_REF_CACHE = 64
 const MAX_UNKNOWN_KEYS = 256
-const CACHE_PARAMS = [
-  "region_id",
-  "country",
-  "q",
-  "collection",
-  "category",
-  "sort",
-  "page",
-  "size",
-  "values",
-  "tags",
-  "categories",
-  "min",
-  "max",
-  "sale",
-]
 const dec = new TextDecoder()
 const SORTS = new Set<string>(["new", "price", "-price", "title", "-title", "relevance"] satisfies Array<Sort>)
 const isSort = (s: string): s is Sort => SORTS.has(s)
@@ -91,6 +77,12 @@ export interface CatalogWorkerOptions<E extends Env = Env> {
   binding?: string
   /** Shared secret variable name (default: MEDUSA_EDGE_SECRET) */
   secret?: string
+  /** Name of the variable with the secret that servers sign a visitor's address with (default: MEDUSA_EDGE_VISITOR_SECRET) */
+  visitorSecret?: string
+  /** Rate limiting binding for one client's uncached lists and facets (default: READ_LIMIT) */
+  readLimit?: string
+  /** Rate limiting binding for all clients' uncached lists and facets (default: READ_LIMIT_TOTAL) */
+  readLimitTotal?: string
   /** Read API base path (default: /catalog) */
   base?: string
   /** Ingest endpoint path (default: /__medusa-edge/ingest) */
@@ -103,12 +95,12 @@ export interface CatalogWorkerOptions<E extends Env = Env> {
 
 export function createCatalogWorker<E extends Env = Env>(o: CatalogWorkerOptions<E> = {}) {
   const binding = o.binding ?? "CATALOG",
-    secretVar = o.secret ?? "MEDUSA_EDGE_SECRET"
+    secretVar = o.secret ?? "MEDUSA_EDGE_SECRET",
+    visitorSecretVar = o.visitorSecret ?? "MEDUSA_EDGE_VISITOR_SECRET"
   const base = (o.base ?? "/catalog").replace(/\/$/, ""),
     ingestPath = o.ingest ?? "/__medusa-edge/ingest",
     maxAge = o.maxAge ?? 10
   let version: { v: string; bookmark: string; at: number } | undefined
-  let versionRefresh: Promise<{ v: string; session: D1DatabaseSession }> | undefined
   let refCacheVersion: string | undefined
   const refCache = new Map<string, Reference>()
   const unknownKeys = new Set<string>()
@@ -130,28 +122,23 @@ export function createCatalogWorker<E extends Env = Env>(o: CatalogWorkerOptions
   }
   // The version and the data are read in one session, so a replica that lags can't put old data under a new version.
   // A remembered version comes with its bookmark: a session from it reads nothing older.
+  // Requests share the version once read, never the read itself: the runtime drops a request's I/O when its client
+  // disconnects, and a promise of that I/O would then leave every other request that awaits it hanging.
   const versioned = async (db: D1Database) => {
     if (version && Date.now() - version.at < VERSION_TTL_MS) {
       return { v: version.v, session: db.withSession(version.bookmark) }
     }
-    versionRefresh ??= (async () => {
-      try {
-        const session = db.withSession("first-unconstrained")
-        const v = String((await readState(session, "version")) ?? 0),
-          bookmark = session.getBookmark()
-        if (v !== refCacheVersion) {
-          refCache.clear()
-          unknownKeys.clear()
-          knownLocales = undefined
-          refCacheVersion = v
-        }
-        version = bookmark ? { v, bookmark, at: Date.now() } : undefined
-        return { v, session }
-      } finally {
-        versionRefresh = undefined
-      }
-    })()
-    return versionRefresh
+    const session = db.withSession("first-unconstrained")
+    const v = String((await readState(session, "version")) ?? 0),
+      bookmark = session.getBookmark()
+    if (v !== refCacheVersion) {
+      refCache.clear()
+      unknownKeys.clear()
+      knownLocales = undefined
+      refCacheVersion = v
+    }
+    version = bookmark ? { v, bookmark, at: Date.now() } : undefined
+    return { v, session }
   }
 
   async function ingest(req: Request, env: Env) {
@@ -183,6 +170,26 @@ export function createCatalogWorker<E extends Env = Env>(o: CatalogWorkerOptions
     return json({ results })
   }
 
+  const perClient = { name: o.readLimit ?? "READ_LIMIT", local: localLimiter(CLIENT_LIMIT) },
+    total = { name: o.readLimitTotal ?? "READ_LIMIT_TOTAL", local: localLimiter(TOTAL_LIMIT) }
+  const within = async (env: Env, { name, local }: { name: string; local: Limiter }, key: string) => {
+    const bound: unknown = own(env, name)?.value
+    if (isLimiter(bound)) {
+      try {
+        return (await bound.limit({ key })).success
+      } catch (error) {
+        console.error(`medusa-edge: ${name}:`, error)
+      }
+    }
+    return (await local.limit({ key })).success
+  }
+  // The client first: what it is refused doesn't use up the total. Visitors a server vouches for have a total of their
+  // own, which direct clients can't use up. The host isn't in the keys: on a wildcard route a client can make up new ones.
+  const admit = async (req: Request, env: Env) => {
+    const { via, address } = await clientOf(req, stringOf(env, visitorSecretVar))
+    return (await within(env, perClient, `${via} ${address}`)) && (await within(env, total, via))
+  }
+
   async function read(req: Request, env: Env, ctx: ExecutionContext, path: string) {
     const u = new URL(req.url),
       key = req.headers.get("x-publishable-api-key") ?? u.searchParams.get("key")
@@ -200,11 +207,8 @@ export function createCatalogWorker<E extends Env = Env>(o: CatalogWorkerOptions
     }
     const locale = rawLocale && knownLocales ? (knownLocales.has(rawLocale) ? rawLocale : undefined) : rawLocale
     const cacheKey = new URL(u.pathname, u.origin)
-    for (const name of CACHE_PARAMS) {
-      const val = u.searchParams.get(name)
-      if (val !== null) {
-        cacheKey.searchParams.set(name, val)
-      }
+    for (const [name, val] of cacheParams(path, u.searchParams)) {
+      cacheKey.searchParams.set(name, val)
     }
     cacheKey.searchParams.set("__key", key)
     cacheKey.searchParams.set("__locale", locale ?? "")
@@ -239,6 +243,18 @@ export function createCatalogWorker<E extends Env = Env>(o: CatalogWorkerOptions
           "x-cache": "MISS",
         })
       }
+    }
+    // These two go through the whole catalog, for as many different queries as a client can think of.
+    if (isQuery(path) && !(await admit(req, env))) {
+      return withHeaders(
+        json({ type: "too_many_requests", message: "Too many requests: try again in a minute" }, 429),
+        {
+          "cache-control": "no-store",
+          "retry-after": "60",
+          vary: READ_VARY,
+          "x-cache": "MISS",
+        },
+      )
     }
     const shop = catalog(session, { key, locale, reference: cachedRef })
     const res = await answer(shop, path, u.searchParams)
@@ -310,6 +326,47 @@ export function createCatalogWorker<E extends Env = Env>(o: CatalogWorkerOptions
   } satisfies ExportedHandler
 }
 
+const isQuery = (path: string) => path === "/products" || path === "/facets"
+const needsRegion = (path: string) => isQuery(path) || path.startsWith("/products/")
+
+const asSet = (v: Array<string> | undefined) => [...new Set(v)].sort().join(",")
+
+/** What the answer depends on, spelled one way: anything else in the URL, or another spelling, must not miss the cache. */
+function cacheParams(path: string, p: URLSearchParams): Array<[string, string]> {
+  const out: Array<[string, string]> = []
+  const add = (name: string, v: string | number | undefined) => {
+    if (v !== undefined && v !== "") {
+      out.push([name, String(v)])
+    }
+  }
+  if (needsRegion(path)) {
+    const regionId = p.get("region_id")
+    add(regionId ? "region_id" : "country", regionId || p.get("country")?.toLowerCase())
+  }
+  if (!isQuery(path)) {
+    return out
+  }
+  const { q, sort, page, size, collection, category, filters = {} } = listQuery(p)
+  if (q !== undefined) {
+    out.push(["q", ftsQuery(q)]) // empty if q has no words: then nothing matches, unlike without q
+  }
+  add("collection", collection)
+  add("category", category)
+  add("values", asSet(filters.values))
+  add("tags", asSet(filters.tags))
+  add("categories", filters.categories?.join(",")) // in order: only the first 50 below them count
+  add("min", filters.min)
+  add("max", filters.max)
+  add("sale", filters.sale ? "true" : undefined)
+  if (path === "/products") {
+    const byDefault = q === undefined ? "new" : "relevance"
+    add("sort", q === undefined && sort === "relevance" ? "new" : (sort ?? byDefault))
+    add("page", page)
+    add("size", size)
+  }
+  return out
+}
+
 async function answer(shop: ReturnType<typeof catalog>, path: string, p: URLSearchParams): Promise<Response> {
   const ref = await shop.reference()
   if (!ref.known) {
@@ -341,8 +398,7 @@ async function answer(shop: ReturnType<typeof catalog>, path: string, p: URLSear
     : country
       ? ref.regions.find(r => r.countries.some(c => c.code === country))
       : undefined
-  const needsRegion = path === "/products" || path === "/facets" || path.startsWith("/products/")
-  if (needsRegion && !region) {
+  if (needsRegion(path) && !region) {
     return json(
       { type: "invalid_data", message: regionId || country ? "No such region" : "region_id or country is required" },
       400,
@@ -351,7 +407,7 @@ async function answer(shop: ReturnType<typeof catalog>, path: string, p: URLSear
   if (!region) {
     return json({ type: "not_found", message: "Not found" }, 404)
   }
-  if (path === "/products" || path === "/facets") {
+  if (isQuery(path)) {
     const query = listQuery(p)
     return json(path === "/products" ? await shop.list(region, query) : await shop.facets(region, query))
   }
@@ -415,6 +471,7 @@ function listQuery(p: URLSearchParams): ListQuery {
   }
 }
 
+const EXPOSE = { "access-control-expose-headers": "retry-after" }
 function corsHeaders(req: Request, env: Env): Record<string, string> {
   const origin = req.headers.get("origin"),
     allowed = (stringOf(env, "STORE_CORS") ?? "")
@@ -425,10 +482,10 @@ function corsHeaders(req: Request, env: Env): Record<string, string> {
     return {}
   }
   if (allowed.includes("*")) {
-    return origin ? { "access-control-allow-origin": "*" } : {}
+    return origin ? { "access-control-allow-origin": "*", ...EXPOSE } : {}
   }
   return origin && allowed.includes(origin)
-    ? { "access-control-allow-origin": origin, vary: "Origin" }
+    ? { "access-control-allow-origin": origin, vary: "Origin", ...EXPOSE }
     : { vary: "Origin" }
 }
 

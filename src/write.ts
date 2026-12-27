@@ -50,6 +50,13 @@ function chunks<T>(items: Array<T>): Array<{ items: Array<T>; json: string }> {
   return out
 }
 
+/** Moves the catalog version if `changed` holds. It goes in the batch that writes the data, so neither commits without the other. */
+const bump = (db: D1Database, changed: string, ...args: Array<string | number>) =>
+  db
+    .prepare(`INSERT INTO state (key, value) SELECT 'version', ?${args.length + 1} WHERE ${changed} ON CONFLICT (key) DO UPDATE
+    SET value = CAST(max(CAST(state.value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)) AS TEXT) RETURNING value`)
+    .bind(...args, String(Date.now()))
+
 const DEPENDENTS = ["price", "membership", "product_fts", "product_translation", "variant"]
 
 export async function writeProducts(
@@ -84,13 +91,12 @@ export async function writeProducts(
 
   const removed: Array<string> = []
   const gone = ids.filter(id => !found.has(id))
+  const liveSql =
+    "SELECT id FROM product WHERE doc IS NOT NULL AND seq < ?1 AND id IN (SELECT value FROM json_each(?2))"
   for (const { json: list } of chunks(gone)) {
     const [live] = await db.batch<{ id: string }>([
-      db
-        .prepare(
-          "SELECT id FROM product WHERE doc IS NOT NULL AND seq < ?1 AND id IN (SELECT value FROM json_each(?2))",
-        )
-        .bind(seq, list),
+      db.prepare(liveSql).bind(seq, list),
+      bump(db, `EXISTS (${liveSql})`, seq, list),
       // Tombstone even unseen IDs so late projections cannot resurrect them.
       db
         .prepare(
@@ -178,6 +184,7 @@ export async function writeProducts(
           `UPDATE product SET handle = NULL WHERE doc IS NULL AND handle IS NOT NULL AND handle IN (SELECT value ->> 'handle' FROM json_each(?1))`,
         )
         .bind(all),
+      bump(db, `EXISTS (SELECT 1 FROM json_each(?2) j ${won})`, seq, all),
     ])
     for (const r of ins.results) {
       written.push(r.id)
@@ -215,12 +222,13 @@ export async function writeStock(
     }
     list.push(r)
   }
-  const diffSql = `SELECT EXISTS (
+  const differs = `EXISTS (
     SELECT 1 FROM json_each(?2) j
     LEFT JOIN stock s ON s.variant_id = j.value ->> 'variant_id' AND s.channel_id = j.value ->> 'channel_id'
     WHERE NOT EXISTS (SELECT 1 FROM stock x WHERE x.variant_id = j.value ->> 'variant_id' AND x.seq > ?1)
       AND (s.available IS NULL OR s.available <> CAST(j.value ->> 'available' AS INTEGER))
-  ) AS changed`
+  )`
+  const diffSql = `SELECT ${differs} AS changed`
   const upsertSql = `INSERT INTO stock (variant_id, channel_id, seq, available)
     SELECT value ->> 'variant_id', value ->> 'channel_id', ?1, value ->> 'available' FROM json_each(?2)
     WHERE NOT EXISTS (SELECT 1 FROM stock s WHERE s.variant_id = value ->> 'variant_id' AND s.seq > ?1)
@@ -228,7 +236,8 @@ export async function writeStock(
   // A row under channel '' (no key has it) keeps each variant's last seq, so an older write loses even when the newer one left no rows.
   const seenSql = `INSERT INTO stock (variant_id, channel_id, seq, available) SELECT value, '', ?1, 0 FROM json_each(?2) WHERE true
     ON CONFLICT (variant_id, channel_id) DO UPDATE SET seq = excluded.seq WHERE excluded.seq > stock.seq`
-  const deleteSql = `DELETE FROM stock WHERE seq < ?1 AND variant_id IN (SELECT value FROM json_each(?2)) RETURNING channel_id`
+  const old = "FROM stock WHERE seq < ?1 AND variant_id IN (SELECT value FROM json_each(?2))"
+  const deleteSql = `DELETE ${old} RETURNING channel_id`
 
   let changed = false
   const seenIds = new Set(variantIds)
@@ -243,10 +252,18 @@ export async function writeStock(
     const hasRows = rowParts.length > 0
     if (hasRows) {
       const rowsJson = `[${rowParts.join(",")}]`
-      stmts.push(db.prepare(diffSql).bind(seq, rowsJson), db.prepare(upsertSql).bind(seq, rowsJson))
+      stmts.push(
+        db.prepare(diffSql).bind(seq, rowsJson),
+        bump(db, differs, seq, rowsJson),
+        db.prepare(upsertSql).bind(seq, rowsJson),
+      )
     }
     const idList = `[${idParts.join(",")}]`
-    stmts.push(db.prepare(seenSql).bind(seq, idList), db.prepare(deleteSql).bind(seq, idList))
+    stmts.push(
+      db.prepare(seenSql).bind(seq, idList),
+      bump(db, `EXISTS (SELECT 1 ${old} AND channel_id <> '')`, seq, idList),
+      db.prepare(deleteSql).bind(seq, idList),
+    )
     const res = await db.batch<{ changed?: number; channel_id?: string }>(stmts)
     if (hasRows && res[0].results[0]?.changed === 1) {
       changed = true
@@ -278,6 +295,7 @@ export async function writeStock(
   for (const { json } of chunks(extra)) {
     const [diff] = await db.batch<{ changed?: number }>([
       db.prepare(diffSql).bind(seq, json),
+      bump(db, differs, seq, json),
       db.prepare(upsertSql).bind(seq, json),
     ])
     if (diff.results[0]?.changed === 1) {
@@ -303,7 +321,8 @@ export async function writeReference(db: D1Database, rows: Array<ReferenceRow>, 
             SET value = excluded.value WHERE CAST(excluded.value AS INTEGER) > CAST(state.value AS INTEGER)`)
             .bind(String(seq)),
         ]
-  const inserts = chunks(prepared).map(({ json }) =>
+  const parts = chunks(prepared)
+  const inserts = parts.map(({ json }) =>
     db
       .prepare(
         `INSERT INTO reference (kind, id, doc) SELECT value ->> 'kind', value ->> 'id', value ->> 'doc' FROM json_each(?1) WHERE ${newest(2)} ON CONFLICT (kind, id) DO UPDATE SET doc = excluded.doc WHERE excluded.doc <> reference.doc`,
@@ -311,13 +330,22 @@ export async function writeReference(db: D1Database, rows: Array<ReferenceRow>, 
       .bind(...withSeq(json)),
   )
   const keys = chunks(rows.map(r => [r.kind, r.id]))
-  const del = db
-    .prepare(
-      `DELETE FROM reference WHERE ${[...keys.map((_, i) => `NOT EXISTS (SELECT 1 FROM json_each(?${i + 1}) j WHERE j.value ->> 0 = reference.kind AND j.value ->> 1 = reference.id)`), newest(keys.length + 1)].join(" AND ")}`,
-    )
-    .bind(...withSeq(...keys.map(k => k.json)))
-  const res = await db.batch([...claim, ...inserts, del])
-  return res.slice(claim.length).reduce((n, r) => n + r.meta.changes, 0)
+  const old = `FROM reference WHERE ${[...keys.map((_, i) => `NOT EXISTS (SELECT 1 FROM json_each(?${i + 1}) j WHERE j.value ->> 0 = reference.kind AND j.value ->> 1 = reference.id)`), newest(keys.length + 1)].join(" AND ")}`
+  const oldArgs = withSeq(...keys.map(k => k.json))
+  const del = db.prepare(`DELETE ${old}`).bind(...oldArgs)
+  // Before the writes, while the rows still differ.
+  const bumps = [
+    ...parts.map(({ json }) =>
+      bump(
+        db,
+        `${newest(2)} AND EXISTS (SELECT 1 FROM json_each(?1) j LEFT JOIN reference r ON r.kind = j.value ->> 'kind' AND r.id = j.value ->> 'id' WHERE r.doc IS NULL OR r.doc <> j.value ->> 'doc')`,
+        ...withSeq(json),
+      ),
+    ),
+    bump(db, `EXISTS (SELECT 1 ${old})`, ...oldArgs),
+  ]
+  const res = await db.batch([...claim, ...bumps, ...inserts, del])
+  return res.slice(claim.length + bumps.length).reduce((n, r) => n + r.meta.changes, 0)
 }
 
 export async function notSeenSince(db: D1Database, seq: number) {
@@ -351,12 +379,7 @@ export const writeState = (db: D1Database, key: string, value: Json) =>
     .bind(key, JSON.stringify(value))
     .run()
 export async function bumpVersion(db: D1Database): Promise<number> {
-  const v = await db
-    .prepare(`INSERT INTO state (key, value) VALUES ('version', ?1) ON CONFLICT (key) DO UPDATE
-    SET value = CAST(max(CAST(state.value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)) AS TEXT) RETURNING value`)
-    .bind(String(Date.now()))
-    .first("value")
-  return Number(v)
+  return Number(await bump(db, "true").first("value"))
 }
 export const readState = async (db: Pick<D1Database, "prepare">, key: string): Promise<Json | undefined> => {
   const v = await db.prepare("SELECT value FROM state WHERE key = ?").bind(key).first<string>("value")

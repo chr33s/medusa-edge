@@ -10,6 +10,7 @@ const bin = path.join(import.meta.dirname, "../src/cli.ts")
 interface WranglerConfig {
   name: string
   vars: { STORE_CORS: string }
+  ratelimits: Array<{ name: string; namespace_id: string }>
   d1_databases: Array<{ binding: string; database_name: string; database_id: string; migrations_dir: string }>
 }
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "medusa-edge-cli-"))
@@ -35,6 +36,12 @@ test("init writes the Worker, with names and paths filled in and a new secret", 
       .join("/"),
   })
   assert.equal(cfg.vars.STORE_CORS, "https://shop.example.com")
+  assert.deepEqual(
+    cfg.ratelimits.map(l => l.name),
+    ["READ_LIMIT", "READ_LIMIT_TOTAL"],
+  )
+  const ids = cfg.ratelimits.map(l => l.namespace_id)
+  assert.ok(ids[0] !== ids[1] && ids.every(id => /^[1-9]\d*$/.test(id)), "a namespace each")
   assert.ok(
     fs.existsSync(path.resolve(out, cfg.d1_databases[0].migrations_dir, "0001_init.sql")),
     "migrations_dir points at the package's migrations",

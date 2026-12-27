@@ -1,5 +1,7 @@
 export const TIMESTAMP = "x-medusa-edge-timestamp"
 export const SIGNATURE = "x-medusa-edge-signature"
+/** Names the visitor a server asks for: see visitorHeaders. */
+export const VISITOR = "x-medusa-edge-visitor"
 export const MAX_SKEW_S = 300
 export const MIN_SECRET = 32
 const HEX64 = /^[0-9a-f]{64}$/i
@@ -51,6 +53,12 @@ export async function sign(secret: string, body: string, now = Date.now()): Prom
   const ts = String(Math.floor(now / 1000))
   return { [TIMESTAMP]: ts, [SIGNATURE]: await hmac(secret, `${ts}.${body}`) }
 }
+
+/** For a server that asks the read API for a visitor: the visitor's address, signed, so the read limit counts each visitor apart. */
+export const visitorHeaders = async (secret: string, address: string): Promise<Record<string, string>> => ({
+  [VISITOR]: address,
+  ...(await sign(secret, `visitor:${address}`)),
+})
 
 export async function verifyBytes(
   secret: string | undefined,
