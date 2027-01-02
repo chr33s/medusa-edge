@@ -17,12 +17,13 @@ Requires Medusa ≥ 2.23.2 (v2) and Node ≥ 24. Uses only Medusa's public APIs 
 
 ```sh
 npm install medusa-edge
+npm install --save-dev wrangler
 npx medusa-edge init edge --cors https://shop.example.com
 npx wrangler login
 npx medusa-edge deploy --dir edge
 ```
 
-`init` writes `edge/worker.js`, `edge/wrangler.jsonc`, and a generated secret in `edge/.dev.vars` (gitignored).
+`init` writes `edge/worker.js`, `edge/wrangler.jsonc`, `edge/README.md`, and a generated secret in `edge/.dev.vars` (gitignored); pass `--name` to set the Worker and database name or `--force` to overwrite.
 `deploy` creates the D1 database, applies migrations, deploys the Worker, and prints its URL. Re-run `deploy` after
 config changes or upgrades. For a custom domain, add `routes` to `edge/wrangler.jsonc`.
 
@@ -76,16 +77,16 @@ Served under `/catalog`. Every request requires a publishable key (`x-publishabl
 returns products in that key's sales channels; an unknown or revoked key gets `401`. Optional locale: `x-medusa-locale` header or `?locale=`. Region:
 `region_id=` or `country=` (ISO 2).
 
-| Endpoint                                   | Response                                                                                             |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `GET /catalog/regions`                     | `{ regions: [{ id, name, currency, countries: [{ code, name }] }] }`                                 |
-| `GET /catalog/collections`                 | `{ collections: [{ id, handle, title }] }`                                                           |
-| `GET /catalog/categories`                  | `{ categories: [{ id, handle, title, description, parent_id, rank, path }] }`                        |
-| `GET /catalog/locales`                     | `{ locales: [{ code, name }] }`                                                                      |
-| `GET /catalog/products?country=dk`         | `{ products: [{ id, handle, title, thumbnail, currency, amount, original }], more }`                 |
-| `GET /catalog/facets?country=dk`           | `{ categories, tags, values: [{ value, count }], price: { min, max } }`                              |
-| `GET /catalog/products/:handle?country=dk` | `{ product: { …, currency, variants: [{ id, title, sku, options, amount, original, available }] } }` |
-| `GET /catalog/variants/:id/channel`        | `{ sales_channel_id }` (channel for adding the variant to a cart)                                    |
+| Endpoint                                   | Response                                                                                                      |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `GET /catalog/regions`                     | `{ regions: [{ id, name, currency, countries: [{ code, name }] }] }`                                          |
+| `GET /catalog/collections`                 | `{ collections: [{ id, handle, title }] }`                                                                    |
+| `GET /catalog/categories`                  | `{ categories: [{ id, handle, title, description, parent_id, rank, path }] }`                                 |
+| `GET /catalog/locales`                     | `{ locales: [{ code, name }] }`                                                                               |
+| `GET /catalog/products?country=dk`         | `{ products: [{ id, handle, title, thumbnail, currency, amount, original }], more }`                          |
+| `GET /catalog/facets?country=dk`           | `{ categories, tags, values: [{ value, count }], price: { min, max } }`                                       |
+| `GET /catalog/products/:handle?country=dk` | `{ product: { …, currency, variants: [{ id, title, sku, tracked, options, amount, original, available }] } }` |
+| `GET /catalog/variants/:id/channel`        | `{ sales_channel_id }` (channel for adding the variant to a cart)                                             |
 
 List/facet query params: `q` (FTS5 search), `collection`, `category` (handle or ID), `sort` (`new`, `price`, `-price`,
 `title`, `-title`, `relevance`), `page` (1–1000), `size` (1–100, default 24), `values`, `tags`, `categories`
@@ -157,7 +158,7 @@ Types (`Card`, `ProductDoc`, `PricedVariant`, `Region`, …) are exported from `
 
 Projected: published products, region calculated/original prices, per-channel stock (capped at 10), translations,
 collections, categories, tags, types, option values, and FTS5 search (title, subtitle, description, variant SKUs and
-titles, tags, type, collection, category names).
+titles, option values, tags, type, collection, category names, and translations).
 
 Not projected: customer-group prices, tax-inclusive prices, metadata, unpublished products.
 
